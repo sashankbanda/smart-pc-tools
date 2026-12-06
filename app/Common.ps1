@@ -145,6 +145,70 @@ $KioskStyles = @'
         </Setter.Value>
       </Setter>
     </Style>
+    <Style TargetType="CheckBox">
+      <Setter Property="Foreground" Value="#0F172A"/>
+    </Style>
+    <Style TargetType="ListBox">
+      <Setter Property="Foreground" Value="#0F172A"/>
+      <Setter Property="Background" Value="Transparent"/>
+    </Style>
+    <Style TargetType="ToolTip">
+      <Setter Property="Foreground" Value="#0F172A"/>
+      <Setter Property="Background" Value="White"/>
+      <Setter Property="BorderBrush" Value="#CBD5E1"/>
+    </Style>
+    <!-- a slim scroll bar that fits both themes -->
+    <Style TargetType="ScrollBar">
+      <Setter Property="Width" Value="10"/>
+      <Setter Property="MinWidth" Value="10"/>
+      <Setter Property="Background" Value="Transparent"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="ScrollBar">
+            <Grid Background="Transparent">
+              <Track x:Name="PART_Track" IsDirectionReversed="True">
+                <Track.Thumb>
+                  <Thumb>
+                    <Thumb.Template>
+                      <ControlTemplate TargetType="Thumb">
+                        <Border Background="#CBD5E1" CornerRadius="4" Margin="2,0"/>
+                      </ControlTemplate>
+                    </Thumb.Template>
+                  </Thumb>
+                </Track.Thumb>
+              </Track>
+            </Grid>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+      <Style.Triggers>
+        <Trigger Property="Orientation" Value="Horizontal">
+          <Setter Property="Width" Value="Auto"/>
+          <Setter Property="MinWidth" Value="0"/>
+          <Setter Property="Height" Value="10"/>
+          <Setter Property="MinHeight" Value="10"/>
+          <Setter Property="Template">
+            <Setter.Value>
+              <ControlTemplate TargetType="ScrollBar">
+                <Grid Background="Transparent">
+                  <Track x:Name="PART_Track">
+                    <Track.Thumb>
+                      <Thumb>
+                        <Thumb.Template>
+                          <ControlTemplate TargetType="Thumb">
+                            <Border Background="#CBD5E1" CornerRadius="4" Margin="0,2"/>
+                          </ControlTemplate>
+                        </Thumb.Template>
+                      </Thumb>
+                    </Track.Thumb>
+                  </Track>
+                </Grid>
+              </ControlTemplate>
+            </Setter.Value>
+          </Setter>
+        </Trigger>
+      </Style.Triggers>
+    </Style>
     <Style TargetType="ProgressBar">
       <Setter Property="Height" Value="10"/>
       <Setter Property="Foreground" Value="#2563EB"/>
@@ -174,6 +238,7 @@ $KioskStyles = @'
       <Setter Property="BorderThickness" Value="0"/>
       <Setter Property="Background" Value="White"/>
       <Setter Property="RowBackground" Value="White"/>
+      <Setter Property="Foreground" Value="#0F172A"/>
       <Setter Property="MinRowHeight" Value="46"/>
       <Setter Property="FontSize" Value="13"/>
     </Style>
@@ -214,6 +279,156 @@ $KioskStyles = @'
       </Style.Triggers>
     </Style>
 '@
+
+# ---------------------------------------------------------------------------
+# light and dark
+# ---------------------------------------------------------------------------
+#
+# Every colour in the windows is written once, as its light-theme value. When the XAML is
+# loaded (ConvertTo-ThemedXaml) and whenever code sets a colour (Set-Color), the value is
+# turned into a named brush in the window's resources; switching the theme just replaces
+# those brushes, and everything on screen follows at once.
+# The same hex value means different things as a background and as text (#0F172A is the
+# sidebar and the ink), so there are two tables: B for backgrounds and borders, F for text
+# and icons. A colour that is not listed stays as it is in both themes.
+
+$ThemeDark = @{
+    B = @{
+        'FFFFFF' = '1E293B'; 'F1F5F9' = '0F172A'; '0F172A' = '0B1120'; 'F8FAFC' = '233044'; 'F8FBFF' = '243352'
+        'EEF2F7' = '2A3950'; 'E2E8F0' = '334155'; 'CBD5E1' = '475569'; '94A3B8' = '64748B'; '64748B' = '94A3B8'
+        'EFF6FF' = '172554'; 'DBEAFE' = '1E3A8A'; 'BFDBFE' = '1E40AF'; '93C5FD' = '3B82F6'
+        'FEF3C7' = '422006'; 'FFFBEB' = '422006'; 'FCD34D' = '854D0E'; 'FFF7ED' = '431407'; 'FDBA74' = '9A3412'
+        'F0FDF4' = '052E16'; 'DCFCE7' = '14532D'; '86EFAC' = '166534'
+        'FEF2F2' = '450A0A'; 'FEE2E2' = '450A0A'; 'FECACA' = '7F1D1D'
+        'F5F3FF' = '2E1065'; 'EDE9FE' = '2E1065'; 'DDD6FE' = '4C1D95'; 'ECFEFF' = '083344'; 'CFFAFE' = '164E63'
+        'FDF2F8' = '500724'; 'FCE7F3' = '500724'; 'FFEDD5' = '431407'; 'E0E7FF' = '312E81'; 'F3F4F6' = '1F2937'
+    }
+    F = @{
+        '0F172A' = 'F1F5F9'; '1E293B' = 'E2E8F0'; '334155' = 'CBD5E1'; '475569' = 'CBD5E1'; '64748B' = '94A3B8'
+        '1D4ED8' = '93C5FD'; '2563EB' = '60A5FA'; '1E3A8A' = 'BFDBFE'; '1E40AF' = 'BFDBFE'
+        '15803D' = '4ADE80'; '166534' = '86EFAC'; '16A34A' = '4ADE80'; '14532D' = 'BBF7D0'
+        'B45309' = 'FBBF24'; '92400E' = 'FCD34D'; '78350F' = 'FDE68A'; 'D97706' = 'FBBF24'
+        'B91C1C' = 'F87171'; '991B1B' = 'FCA5A5'; 'DC2626' = 'F87171'; '7F1D1D' = 'FECACA'
+        'C2410C' = 'FB923C'; '7C2D12' = 'FED7AA'; '9A3412' = 'FDBA74'; 'EA580C' = 'FB923C'
+        '7C3AED' = 'A78BFA'; '6D28D9' = 'C4B5FD'; '5B21B6' = 'DDD6FE'; '0891B2' = '22D3EE'; '0E7490' = '67E8F9'
+        'DB2777' = 'F472B6'; 'BE185D' = 'F9A8D4'; '4F46E5' = '818CF8'; '4338CA' = 'A5B4FC'; '374151' = 'D1D5DB'
+    }
+}
+$Theme = @{ Dark = $false; Keys = @{}; Path = (Join-Path $env:APPDATA 'SmartTransfer\theme.txt') }
+
+function Get-ThemePreference {
+    # What was chosen last time in any of the tools; otherwise what Windows is set to.
+    try {
+        if (Test-Path -LiteralPath $Theme.Path) {
+            $saved = ([System.IO.File]::ReadAllText($Theme.Path)).Trim().ToLowerInvariant()
+            if ($saved -eq 'dark') { return $true }
+            if ($saved -eq 'light') { return $false }
+        }
+    }
+    catch { }
+    try {
+        $v = Get-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize' -Name 'AppsUseLightTheme' -ErrorAction Stop
+        return ([int] $v.AppsUseLightTheme -eq 0)
+    }
+    catch { return $false }
+}
+$Theme.Dark = Get-ThemePreference
+
+function Get-ThemeRole {
+    param([string] $Property)
+    if ($Property -eq 'Foreground') { return 'F' }
+    return 'B'
+}
+
+function Get-ThemeColor {
+    # A light-theme colour as it looks in the current theme: '#RRGGBB'.
+    param([string] $Role, [string] $Color)
+    $hex = $Color.TrimStart('#').ToUpperInvariant()
+    if ($hex -eq 'WHITE') { $hex = 'FFFFFF' }
+    if ($Theme.Dark -and $ThemeDark[$Role].ContainsKey($hex)) { $hex = $ThemeDark[$Role][$hex] }
+    return '#' + $hex
+}
+
+function Get-ThemeKey {
+    # The name of the brush for a colour in a role; made on first use.
+    param([string] $Role, [string] $Color)
+    $hex = $Color.TrimStart('#').ToUpperInvariant()
+    if ($hex -eq 'WHITE') { $hex = 'FFFFFF' }
+    $key = 'T' + $Role + $hex
+    if (-not $Theme.Keys.ContainsKey($key)) {
+        $Theme.Keys[$key] = @{ Role = $Role; Hex = $hex }
+        if ($window) { Set-ThemeBrush $key }
+    }
+    return $key
+}
+
+function Set-ThemeBrush {
+    param([string] $Key)
+    $k = $Theme.Keys[$Key]
+    # (::new, not New-Object: that would hand WPF a PowerShell wrapper instead of the brush)
+    $brush = [System.Windows.Media.SolidColorBrush]::new([System.Windows.Media.Color] [System.Windows.Media.ColorConverter]::ConvertFromString((Get-ThemeColor $k.Role $k.Hex)))
+    $brush.Freeze()
+    $window.Resources[$Key] = $brush
+}
+
+function ConvertTo-ThemedXaml {
+    # Colours written in the XAML become references to theme brushes.
+    param([string] $Xaml)
+    $color = '(#[0-9A-Fa-f]{6}|White)'
+    $Xaml = [regex]::Replace($Xaml, ('Property="(\w+)" Value="' + $color + '"'), {
+        param($m) 'Property="{0}" Value="{{DynamicResource {1}}}"' -f $m.Groups[1].Value, (Get-ThemeKey (Get-ThemeRole $m.Groups[1].Value) $m.Groups[2].Value)
+    })
+    $Xaml = [regex]::Replace($Xaml, ('\b(Foreground|Background|BorderBrush|Fill|Stroke|HorizontalGridLinesBrush|RowBackground)="' + $color + '"'), {
+        param($m) '{0}="{{DynamicResource {1}}}"' -f $m.Groups[1].Value, (Get-ThemeKey (Get-ThemeRole $m.Groups[1].Value) $m.Groups[2].Value)
+    })
+    return $Xaml
+}
+
+function Set-Theme {
+    param([bool] $Dark, [switch] $Save)
+    $Theme.Dark = $Dark
+    foreach ($key in @($Theme.Keys.Keys)) { Set-ThemeBrush $key }
+    try {
+        $handle = (New-Object System.Windows.Interop.WindowInteropHelper $window).Handle
+        if ($handle -ne [IntPtr]::Zero) { [IPhoneTransferApp.Native]::SetDarkTitleBar($handle, $Dark) }
+    }
+    catch { }
+    if ($ui.ThemeButton) { if ($Dark) { $ui.ThemeButton.Content = 'Switch to the light theme' } else { $ui.ThemeButton.Content = 'Switch to the dark theme' } }
+    # Status colours in lists are kept as text: the row classes show them through this map.
+    $map = $null
+    if ($Dark) {
+        $map = New-Object 'System.Collections.Generic.Dictionary[string,string]'
+        foreach ($pair in $ThemeDark.F.GetEnumerator()) { $map['#' + $pair.Key] = '#' + $pair.Value }
+    }
+    foreach ($name in 'IPhoneTransferApp.Row', 'SmartMemory.AppRow') { $type = $name -as [type]; if ($type) { $type::ColorMap = $map } }
+    # ... and the window script refreshes the rows it has on screen.
+    if (Get-Command Update-ThemeColors -ErrorAction SilentlyContinue) { Update-ThemeColors }
+    if ($Save) {
+        try {
+            [void] [System.IO.Directory]::CreateDirectory((Split-Path -Parent $Theme.Path))
+            [System.IO.File]::WriteAllText($Theme.Path, $(if ($Dark) { 'dark' } else { 'light' }))
+        }
+        catch { }
+    }
+}
+
+function Convert-ThemeText {
+    # A status colour kept as text ('#15803D'), from whichever theme it was made in, to the current one.
+    param([string] $Color)
+    $hex = $Color.TrimStart('#').ToUpperInvariant()
+    foreach ($pair in $ThemeDark.F.GetEnumerator()) { if ($pair.Value -eq $hex) { $hex = $pair.Key; break } }
+    return (Get-ThemeColor 'F' $hex)
+}
+
+function Initialize-Theme {
+    # Once the window exists: make every brush, and wire the switch in the sidebar.
+    # -Forced is for test runs and screenshots: 'dark' or 'light' whatever was saved.
+    param([string] $Forced = '')
+    if ($Forced -eq 'dark') { $Theme.Dark = $true } elseif ($Forced -eq 'light') { $Theme.Dark = $false }
+    Set-Theme $Theme.Dark
+    $window.Add_SourceInitialized({ try { [IPhoneTransferApp.Native]::SetDarkTitleBar((New-Object System.Windows.Interop.WindowInteropHelper $window).Handle, $Theme.Dark) } catch { } })
+    if ($ui.ThemeButton) { $ui.ThemeButton.Add_Click({ Invoke-Safely { Set-Theme (-not $Theme.Dark) -Save } }) }
+}
 
 # ---------------------------------------------------------------------------
 # formatting
@@ -308,7 +523,15 @@ function Open-Path {
     if ($Path -and (Test-Path -LiteralPath $Path)) { Start-Process -FilePath $Path }
 }
 
-function Set-Color { param($Element, [string] $Property, [string] $Color) $Element.$Property = (New-Object System.Windows.Media.BrushConverter).ConvertFromString($Color) }
+function Set-Color {
+    # Colours are given as their light-theme value; the element follows the theme from then on.
+    param($Element, [string] $Property, [string] $Color)
+    if ($Color -match '^(#[0-9A-Fa-f]{6}|White)$') {
+        $field = $Element.GetType().GetField($Property + 'Property', [System.Reflection.BindingFlags] 'Public, Static, FlattenHierarchy')
+        if ($field) { $Element.SetResourceReference($field.GetValue($null), (Get-ThemeKey (Get-ThemeRole $Property) $Color)); return }
+    }
+    $Element.$Property = (New-Object System.Windows.Media.BrushConverter).ConvertFromString($Color)
+}
 
 function Get-SafeName {
     param([string] $Name)
@@ -608,7 +831,14 @@ function Save-Screenshot {
         if ($env:SMART_SCREENSHOT_SCALE) { $scale = [double]::Parse($env:SMART_SCREENSHOT_SCALE, [Globalization.CultureInfo]::InvariantCulture) }
         $w = [int] ($content.ActualWidth * $scale); $h = [int] ($content.ActualHeight * $scale); $dpi = 96 * $scale
         $bitmap = New-Object System.Windows.Media.Imaging.RenderTargetBitmap($w, $h, $dpi, $dpi, [System.Windows.Media.PixelFormats]::Pbgra32)
-        $bitmap.Render($content)
+        # The window's own background is not part of its content: paint it underneath.
+        $visual = New-Object System.Windows.Media.DrawingVisual
+        $dc = $visual.RenderOpen()
+        $rect = New-Object System.Windows.Rect 0, 0, $content.ActualWidth, $content.ActualHeight
+        if ($window.Background) { $dc.DrawRectangle($window.Background, $null, $rect) }
+        $dc.DrawRectangle((New-Object System.Windows.Media.VisualBrush $content), $null, $rect)
+        $dc.Close()
+        $bitmap.Render($visual)
         $encoder = New-Object System.Windows.Media.Imaging.PngBitmapEncoder
         $encoder.Frames.Add([System.Windows.Media.Imaging.BitmapFrame]::Create($bitmap))
         $auto.Shot++

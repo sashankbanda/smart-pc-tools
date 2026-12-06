@@ -49,6 +49,8 @@ Everything about the three tools, step by step. New here? The short version is i
 
 - **Pause or Stop at any time.** Need your phone back for a while? Pause, unplug, and carry on later. Everything copied so far is kept, and next time it continues where it stopped.
 - **Phone unplugged or locked during copying?** The app waits. Plug it back in, unlock it, and it carries on by itself.
+- **You can walk away.** If the phone stops sending files, the app gets it going again by itself - it tries again after a short pause, then after longer ones, for as long as it takes - and meanwhile tells you on screen what it is doing. A file that makes trouble is put aside and tried again after the others, so one bad file never holds up the rest.
+- **You see every file.** *What is happening* lists each file as it is copied; if one fails, it says why in plain words. **Skip this file** leaves the current file for later. Files that could not be copied in the end are listed with the reason, and pressing *Continue copying* tries just those again.
 - **Your photos are never changed.** They are copied exactly as they are, with their original dates.
 - **Files from a folder go to the Recycle Bin** when you choose to remove them, so you can still get them back.
 
@@ -117,7 +119,9 @@ When your PC has little memory (RAM) and too many apps are open, everything gets
 | My **iPhone** does not show up | Install **Apple Devices** from the Microsoft Store, unplug and plug back in, unlock the iPhone and tap **Trust**. Tapped *Don't Trust* by mistake? On the iPhone: *Settings > General > Transfer or Reset iPhone > Reset > Reset Location & Privacy*, then plug in again. |
 | My **Android** phone does not show up | Choose **File transfer** in the phone's USB notification, and try another cable - many cables only charge. |
 | The phone shows up, but empty | Unlock it and keep it unlocked. An iPhone with *Optimize iPhone Storage* keeps the originals in iCloud: choose *Download and Keep Originals* in *Settings > Photos* first. |
-| *"The phone has stopped sending files"* | Unplug it, plug it back in and unlock it - copying continues by itself. |
+| *"The phone has stopped sending files"* | The app tries again by itself, so you can simply wait. To hurry it: unplug the phone, plug it back in and unlock it, or press **Try again now**. |
+| Copying from an **iPhone** is slow, or files fail with *"could not hand this file over"* | The iPhone converts photos and videos while sending them. On the iPhone: *Settings > Apps > Photos > Transfer to Mac or PC > **Keep Originals***, then connect again. Faster, smaller, and the untouched originals. |
+| I prefer a dark (or light) window | Every tool has a **Switch to the dark theme** link at the bottom left. It starts out the way Windows is set. |
 | Some files *"need attention"* after the check | Press **Try again**. Those files are never removed from the phone. |
 | I freed up space but the PC shows little difference | Removed files are in the **Recycle Bin** - empty it to get the space back. On an iPhone, also empty *Photos > Albums > Recently Deleted*. |
 | I want to see what happened | Every tool has an **Open the activity log** link at the bottom left. |

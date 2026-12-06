@@ -150,7 +150,8 @@ __KIOSK_STYLES__
                          Foreground="#94A3B8" FontSize="11" TextWrapping="Wrap" Margin="0,6,0,0"/>
             </StackPanel>
           </Border>
-          <Button x:Name="OpenLogButton" Content="Open the activity log" Style="{StaticResource SideLink}" HorizontalAlignment="Left"/>
+          <Button x:Name="OpenLogButton" Content="Open the activity log" Style="{StaticResource SideLink}" HorizontalAlignment="Left" Margin="0,0,0,8"/>
+          <Button x:Name="ThemeButton" Content="Switch to the dark theme" Style="{StaticResource SideLink}" HorizontalAlignment="Left"/>
         </StackPanel>
       </DockPanel>
     </Border>
@@ -379,7 +380,7 @@ __KIOSK_STYLES__
   </Grid>
 </Window>
 '@
-[xml] $xaml = $xamlText.Replace('__KIOSK_STYLES__', $KioskStyles)
+[xml] $xaml = ConvertTo-ThemedXaml ($xamlText.Replace('__KIOSK_STYLES__', $KioskStyles))
 
 $window = [System.Windows.Markup.XamlReader]::Load((New-Object System.Xml.XmlNodeReader $xaml))
 $ui = @{}
@@ -387,6 +388,7 @@ foreach ($node in $xaml.SelectNodes('//*[@*[local-name()="Name"]]')) {
     $name = $node.Attributes | Where-Object { $_.LocalName -eq 'Name' } | Select-Object -First 1 -ExpandProperty Value
     if ($name) { $ui[$name] = $window.FindName($name) }
 }
+Initialize-Theme $(if ($env:SMART_THEME) { $env:SMART_THEME } else { '' })
 $window.TaskbarItemInfo = New-Object System.Windows.Shell.TaskbarItemInfo
 [IPhoneTransferApp.Native]::SetAppId('SmartTransfer.Cleanup')
 $IconPath = Join-Path $PSScriptRoot 'iPhoneTransfer.ico'

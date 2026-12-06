@@ -177,7 +177,8 @@ __KIOSK_STYLES__
             <TextBlock Text="A newer version of Smart Transfer was installed. Close this window and open the app again to use it." Foreground="#FEF3C7" FontSize="12" TextWrapping="Wrap"/>
           </Border>
           <Button x:Name="ShortcutButton" Content="Add a desktop shortcut" Style="{StaticResource SideLink}" HorizontalAlignment="Left" Margin="0,0,0,8"/>
-          <Button x:Name="OpenLogButton" Content="Open the activity log" Style="{StaticResource SideLink}" HorizontalAlignment="Left"/>
+          <Button x:Name="OpenLogButton" Content="Open the activity log" Style="{StaticResource SideLink}" HorizontalAlignment="Left" Margin="0,0,0,8"/>
+          <Button x:Name="ThemeButton" Content="Switch to the dark theme" Style="{StaticResource SideLink}" HorizontalAlignment="Left"/>
         </StackPanel>
       </DockPanel>
     </Border>
@@ -398,8 +399,46 @@ __KIOSK_STYLES__
             <WrapPanel x:Name="WorkStats" Margin="0,16,0,0">
               <Border Background="#F0FDF4" CornerRadius="8" Padding="12,6" Margin="0,0,10,0"><TextBlock x:Name="StatCopied" Foreground="#166534" FontWeight="SemiBold" FontSize="13"/></Border>
               <Border Background="#E2E8F0" CornerRadius="8" Padding="12,6" Margin="0,0,10,0"><TextBlock x:Name="StatAlready" Foreground="#334155" FontWeight="SemiBold" FontSize="13"/></Border>
-              <Border Background="#FEF2F2" CornerRadius="8" Padding="12,6"><TextBlock x:Name="StatFailed" Foreground="#991B1B" FontWeight="SemiBold" FontSize="13"/></Border>
+              <Border Background="#FEF2F2" CornerRadius="8" Padding="12,6" Margin="0,0,10,0"><TextBlock x:Name="StatFailed" Foreground="#991B1B" FontWeight="SemiBold" FontSize="13"/></Border>
+              <Border x:Name="StatLaterChip" Background="#FEF3C7" CornerRadius="8" Padding="12,6" Visibility="Collapsed"><TextBlock x:Name="StatLater" Foreground="#92400E" FontWeight="SemiBold" FontSize="13"/></Border>
             </WrapPanel>
+            <!-- every file as it happens: what, and when something goes wrong, why -->
+            <Border x:Name="ActivityCard" Style="{StaticResource Card}" Margin="0,16,0,0" Padding="0">
+              <StackPanel>
+                <DockPanel Margin="20,14,20,8">
+                  <Button x:Name="SkipButton" DockPanel.Dock="Right" Content="Skip this file" Style="{StaticResource Secondary}" Padding="14,6" FontSize="13"
+                          ToolTip="Leave the file being copied right now for later and carry on with the others. It is tried again at the end."/>
+                  <CheckBox x:Name="ProblemsOnlyCheck" DockPanel.Dock="Right" Content="Only problems" VerticalAlignment="Center" VerticalContentAlignment="Center" Margin="0,0,18,0" FontSize="13"/>
+                  <TextBlock Text="What is happening" FontWeight="SemiBold" FontSize="15" VerticalAlignment="Center"/>
+                </DockPanel>
+                <TextBlock x:Name="ActivityEmpty" Text="Each file shows up here as it is copied - and if one makes trouble, why." Foreground="#64748B" FontSize="13" Margin="20,0,20,16" TextWrapping="Wrap"/>
+                <ListBox x:Name="ActivityList" Height="190" BorderThickness="0" Margin="10,0,6,10" Visibility="Collapsed"
+                         ScrollViewer.HorizontalScrollBarVisibility="Disabled" VirtualizingPanel.IsVirtualizing="True">
+                  <ListBox.ItemContainerStyle>
+                    <Style TargetType="ListBoxItem">
+                      <Setter Property="Focusable" Value="False"/>
+                      <Setter Property="Template">
+                        <Setter.Value>
+                          <ControlTemplate TargetType="ListBoxItem"><ContentPresenter Margin="10,3"/></ControlTemplate>
+                        </Setter.Value>
+                      </Setter>
+                    </Style>
+                  </ListBox.ItemContainerStyle>
+                  <ListBox.ItemTemplate>
+                    <DataTemplate>
+                      <Grid>
+                        <Grid.ColumnDefinitions><ColumnDefinition Width="22"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                        <TextBlock Text="{Binding Types}" Foreground="{Binding StatusColor}" FontWeight="Bold"/>
+                        <TextBlock Grid.Column="1" TextWrapping="Wrap">
+                          <Run Text="{Binding Name, Mode=OneWay}" FontWeight="SemiBold"/><Run Text="{Binding Status, Mode=OneWay}" Foreground="{Binding StatusColor}"/>
+                        </TextBlock>
+                        <TextBlock Grid.Column="2" Text="{Binding Size}" Foreground="#64748B" Margin="14,0,0,0"/>
+                      </Grid>
+                    </DataTemplate>
+                  </ListBox.ItemTemplate>
+                </ListBox>
+              </StackPanel>
+            </Border>
           </StackPanel>
         </ScrollViewer>
 
@@ -516,7 +555,7 @@ __KIOSK_STYLES__
   </Grid>
 </Window>
 '@
-[xml] $xaml = $xamlText.Replace('__KIOSK_STYLES__', $KioskStyles)
+[xml] $xaml = ConvertTo-ThemedXaml ($xamlText.Replace('__KIOSK_STYLES__', $KioskStyles))
 
 $window = [System.Windows.Markup.XamlReader]::Load((New-Object System.Xml.XmlNodeReader $xaml))
 $ui = @{}
@@ -524,6 +563,7 @@ foreach ($node in $xaml.SelectNodes('//*[@*[local-name()="Name"]]')) {
     $name = $node.Attributes | Where-Object { $_.LocalName -eq 'Name' } | Select-Object -First 1 -ExpandProperty Value
     if ($name) { $ui[$name] = $window.FindName($name) }
 }
+Initialize-Theme $(if ($env:SMART_THEME) { $env:SMART_THEME } else { '' })
 $window.TaskbarItemInfo = New-Object System.Windows.Shell.TaskbarItemInfo
 $IconPath = Join-Path $PSScriptRoot 'iPhoneTransfer.ico'
 [IPhoneTransferApp.Native]::SetAppId('SmartTransfer.App')
@@ -571,6 +611,96 @@ $ui.FolderGrid.ItemsSource = $app.Rows
 $ui.DeleteGrid.ItemsSource = $app.DeleteRows
 
 $GREEN = '#15803D'; $AMBER = '#B45309'; $RED = '#B91C1C'; $GRAY = '#64748B'; $BLUE = '#1D4ED8'
+$app.Activity = New-Object 'System.Collections.ObjectModel.ObservableCollection[IPhoneTransferApp.Row]'
+$app.ActivityProblems = New-Object 'System.Collections.ObjectModel.ObservableCollection[IPhoneTransferApp.Row]'
+$app.Later = @{}; $app.Trouble = $null; $app.EngineQuiet = $false
+$ui.ActivityList.ItemsSource = $app.Activity
+
+function Update-ThemeColors {
+    # Called when the theme changes: lists that keep a colour as text show it again.
+    if (-not $app) { return }
+    foreach ($list in @($app.Rows, $app.DeleteRows, $app.Activity, $app.ActivityProblems)) { foreach ($r in $list) { $r.RefreshColor() } }
+}
+
+function Reset-Activity {
+    $app.Activity.Clear(); $app.ActivityProblems.Clear(); $app.Later = @{}
+    $ui.ActivityList.Visibility = 'Collapsed'; $ui.ActivityEmpty.Visibility = 'Visible'
+    $ui.StatLaterChip.Visibility = 'Collapsed'
+    $ui.ProblemsOnlyCheck.IsChecked = $false
+    $ui.ActivityList.ItemsSource = $app.Activity
+}
+
+function Add-Activity {
+    # One line per thing that happens to a file, newest on top: copied, trying again (and
+    # why), put back for later (and why), not copied (and why).
+    param($e)
+    $r = New-Object IPhoneTransferApp.Row
+    $r.Name = [string] $e.Name
+    $r.Size = Format-Bytes ([double] $e.Size)
+    $key = ([string] $e.Folder + '|' + [string] $e.Name).ToLowerInvariant()
+    $text = [string] $e.Text
+    switch ([string] $e.State) {
+        'ok' {
+            $r.Types = $CHECK; $r.StatusColor = $GREEN
+            if (-not $text) { $text = 'copied' }
+            if ([double] $e.Seconds -ge 1) { $text += (' in {0} s' -f [int] [math]::Round([double] $e.Seconds)) }
+            $app.Later.Remove($key)
+        }
+        'retry'   { $r.Types = '!'; $r.StatusColor = $AMBER }
+        'later'   { $r.Types = [string] [char] 0x21BB; $r.StatusColor = $AMBER; $app.Later[$key] = $true }
+        'skipped' { $r.Types = [string] [char] 0x21BB; $r.StatusColor = $AMBER; $app.Later[$key] = $true }
+        'failed'  { $r.Types = [string] [char] 0x2715; $r.StatusColor = $RED; $app.Later.Remove($key) }
+    }
+    $r.Status = '   ' + $text
+    $app.Activity.Insert(0, $r)
+    while ($app.Activity.Count -gt 400) { $app.Activity.RemoveAt($app.Activity.Count - 1) }
+    if ($e.State -ne 'ok') {
+        $app.ActivityProblems.Insert(0, $r)
+        while ($app.ActivityProblems.Count -gt 1000) { $app.ActivityProblems.RemoveAt($app.ActivityProblems.Count - 1) }
+        Write-UiLog ("file: {0}\{1} {2}: {3}" -f $e.Folder, $e.Name, $e.State, $text)
+    }
+    if ($ui.ActivityList.Visibility -ne 'Visible') { $ui.ActivityList.Visibility = 'Visible'; $ui.ActivityEmpty.Visibility = 'Collapsed' }
+    if ($app.Later.Count -gt 0) { $ui.StatLater.Text = 'Waiting for another try ' + (Format-Count $app.Later.Count); $ui.StatLaterChip.Visibility = 'Visible' }
+    else { $ui.StatLaterChip.Visibility = 'Collapsed' }
+}
+
+function Update-Trouble {
+    # The banner while the engine is getting a phone going again that stopped sending files.
+    if (-not $app.Trouble) { return }
+    $left = [int] [math]::Ceiling(($app.Trouble.Until - [DateTime]::UtcNow).TotalSeconds)
+    $when = 'now'
+    if ($left -gt 90) { $when = ('in about {0} min' -f [int] [math]::Ceiling($left / 60)) } elseif ($left -gt 0) { $when = "in $left s" }
+    $text = ('Smart Transfer is trying again by itself {0}' -f $when)
+    if ($app.Trouble.Level -gt 1) { $text += (' (try {0})' -f $app.Trouble.Level) }
+    $text += '. Nothing done so far is lost'
+    if ($app.Trouble.Level -gt 1) { $text += ('. If it keeps happening: unplug {0}, plug it back in and unlock it - it then carries on at once.' -f (Get-SourceWord)) } else { $text += '.' }
+    $ui.WaitingText.Text = $text
+}
+
+function Update-EngineWatch {
+    # The engine marks time while it works. No mark for minutes means Windows itself is not
+    # getting an answer about the phone, somewhere the engine cannot time out: say so, rather
+    # than show a progress bar that stands still without a word.
+    $p = $sync.Progress
+    $quiet = $false
+    # Only where the engine is sure to mark time: while files are copied or compared (reading a
+    # big folder's list off a phone can take minutes in one go, and is not a sign of trouble).
+    $watched = ($p.Phase -eq 'Copy') -or ($p.Phase -eq 'Verify' -and $p.Step -eq 'Checking every file')
+    if ($watched -and $p.Beat -and -not $p.Paused -and -not $app.Trouble -and -not $app.Waiting) { $quiet = (([DateTime]::UtcNow - $p.Beat).TotalSeconds -gt 150) }
+    if ($quiet -eq $app.EngineQuiet) { return }
+    $app.EngineQuiet = $quiet
+    if ($quiet) {
+        Write-UiLog 'the engine has not marked time for over two minutes'
+        $ui.WaitingTitle.Text = 'Windows is not getting an answer from ' + (Get-SourceWord)
+        $ui.WaitingText.Text = ('Unplug {0}, plug it back in and unlock it - that usually gets things going again. If nothing changes after that, close this window and open Smart Transfer again: it continues where it stopped, and everything copied so far is safe.' -f (Get-SourceWord))
+        $ui.TryAgainButton.Visibility = 'Collapsed'
+        $ui.WaitingBanner.Visibility = 'Visible'
+        $window.TaskbarItemInfo.ProgressState = 'Error'
+        [System.Media.SystemSounds]::Exclamation.Play()
+    }
+    else { $ui.WaitingBanner.Visibility = 'Collapsed'; $window.TaskbarItemInfo.ProgressState = 'Normal' }
+}
+
 
 # ---------------------------------------------------------------------------
 # small helpers
@@ -1708,7 +1838,10 @@ function Start-Copy {
     $ui.WorkAmounts.Text = 'Getting ready...'; $ui.WorkRate.Text = ''; $ui.WorkCurrent.Text = ''
     $ui.WorkStats.Visibility = 'Visible'
     $ui.StatCopied.Text = 'Copied 0'; $ui.StatAlready.Text = 'Already there 0'; $ui.StatFailed.Text = 'Problems 0'
-    $ui.WaitingBanner.Visibility = 'Collapsed'
+    $ui.WaitingBanner.Visibility = 'Collapsed'; $app.Trouble = $null; $app.EngineQuiet = $false
+    Reset-Activity
+    $ui.ActivityCard.Visibility = 'Visible'; $ui.SkipButton.Visibility = 'Visible'; $ui.SkipButton.IsEnabled = $true
+    $sync.SkipFile = $false; $sync.Progress.Beat = [DateTime]::UtcNow
     $window.TaskbarItemInfo.ProgressState = 'Normal'
     $sync.Pause = $false
     Show-Step 'Work'
@@ -1723,6 +1856,9 @@ function Update-WorkLive {
     if ($app.CopyRunning -and $p.Phase -eq 'Copy') { $verb = 'copying' }
     elseif ($app.CheckRunning -and $p.Phase -eq 'Verify') { $verb = 'checking' }
     else { return }
+    Update-Trouble
+    Update-EngineWatch
+    if ($verb -eq 'copying') { $ui.SkipButton.IsEnabled = (-not $sync.SkipFile -and -not $p.Waiting -and -not $p.Paused -and -not $sync.Cancel) }
     $total = [double] $p.BytesTotal
     $done = [double] $p.BytesDone + [double] $p.CurrentBytes
     $fraction = 0.0
@@ -1759,6 +1895,7 @@ function Update-WorkLive {
 function Complete-Copy {
     param($Result)
     $app.CopyRunning = $false
+    $ui.SkipButton.Visibility = 'Collapsed'; $app.Trouble = $null; $app.EngineQuiet = $false; $ui.WaitingBanner.Visibility = 'Collapsed'
     $app.CopyDone = $Result
     $window.Title = 'Smart Transfer'
     if ($Result.Seconds -gt 30 -and $Result.Speed -gt 1MB) { $app.Speed = [double] $Result.Speed; $settings.Speed[$app.SourceType] = $app.Speed; Save-Settings }
@@ -1799,6 +1936,8 @@ function Start-Check {
         $ui.WorkSubText.Text = ('Each file from {0} is compared with its copy: name, size, and a digital fingerprint of the content.' -f (Get-SourceWord))
     }
     Set-Phase 'Check'
+    $ui.SkipButton.Visibility = 'Collapsed'; $app.Trouble = $null; $app.EngineQuiet = $false; $sync.Progress.Beat = [DateTime]::UtcNow
+    if (-not $app.CopyDone) { $ui.ActivityCard.Visibility = 'Collapsed' }
     if (-not $app.CopyDone) { $ui.WorkStats.Visibility = 'Collapsed' }
     $ui.WorkPercent.Text = '0%'; $ui.WorkBar.Value = 0
     $ui.WorkAmounts.Text = 'Getting ready...'; $ui.WorkRate.Text = ''; $ui.WorkCurrent.Text = ''
@@ -2178,20 +2317,26 @@ function Invoke-EngineEvent {
             $ui.StatCopied.Text = 'Copied ' + (Format-Count ([int64] $e.TotalCopied))
             $ui.StatFailed.Text = 'Problems ' + (Format-Count ([int64] $e.TotalFailed))
         }
+        'File' { Add-Activity $e }
         'Trouble' {
-            # Connected, but the phone has stopped handing over files.
+            # Connected, but the phone has stopped handing over files. The engine gets it going
+            # again by itself (Repair-Source); this says so, and offers to hurry it.
             $app.Waiting = [bool] $e.On
             if ($e.On) {
+                $until = [DateTime]::UtcNow.AddSeconds(15); if ($e.Until) { $until = [DateTime] $e.Until }
+                $app.Trouble = @{ Level = [math]::Max(1, [int] $e.Level); Until = $until }
                 $ui.WaitingTitle.Text = (Get-SourceWordTitle) + ' has stopped sending files'
-                $ui.WaitingText.Text = 'Unplug it, plug it back in and unlock it - it then continues by itself. Or press "Try again now". Nothing done so far is lost.'
+                Update-Trouble
                 $ui.TryAgainButton.Visibility = 'Visible'
                 $ui.WaitingBanner.Visibility = 'Visible'
                 $ui.WorkRate.Text = ('Waiting for {0}...' -f (Get-SourceWord))
-                if ($app.Page -eq 'Free') { $ui.DeleteStep.Text = 'The phone has stopped answering - unplug it, plug it back in and unlock it. Removing then continues by itself.'; Set-Color $ui.DeleteStep 'Foreground' $AMBER }
+                if ($app.Page -eq 'Free') { $ui.DeleteStep.Text = 'The phone has stopped answering - trying again by itself. Unplugging it and plugging it back in helps.'; Set-Color $ui.DeleteStep 'Foreground' $AMBER }
                 $window.TaskbarItemInfo.ProgressState = 'Paused'
-                [System.Media.SystemSounds]::Exclamation.Play()
+                # One sound when it turns out not to be a passing hiccup - not one per try, all night.
+                if ([int] $e.Level -eq 2) { [System.Media.SystemSounds]::Exclamation.Play() }
             }
             else {
+                $app.Trouble = $null
                 $ui.WaitingBanner.Visibility = 'Collapsed'; $ui.TryAgainButton.Visibility = 'Collapsed'
                 $window.TaskbarItemInfo.ProgressState = 'Normal'
             }
@@ -2300,6 +2445,8 @@ $ui.CompareButton.Add_Click({ Invoke-Safely {
     Send-Command @{ Name = 'Compare'; Folders = $names }
 } })
 $ui.TryAgainButton.Add_Click({ Invoke-Safely { $sync.TryAgain = $true; $ui.TryAgainButton.Visibility = 'Collapsed'; $ui.WorkRate.Text = 'Trying again...' } })
+$ui.SkipButton.Add_Click({ Invoke-Safely { $sync.SkipFile = $true; $ui.SkipButton.IsEnabled = $false; Write-UiLog 'skip this file pressed' } })
+$ui.ProblemsOnlyCheck.Add_Click({ Invoke-Safely { if ($ui.ProblemsOnlyCheck.IsChecked) { $ui.ActivityList.ItemsSource = $app.ActivityProblems } else { $ui.ActivityList.ItemsSource = $app.Activity } } })
 $ui.OpenReportButton.Add_Click({ Invoke-Safely { Open-Path $app.Report } })
 $ui.OpenDestButton.Add_Click({ Invoke-Safely { Open-Destination } })
 $ui.FullCheckButton.Add_Click({ Invoke-Safely {
@@ -2583,5 +2730,12 @@ Write-UiLog ("app started (source folder: '{0}', demo phone: '{1}', autopilot: {
 $timer.Stop()
 $sync.Cancel = $true
 $sync.Quit = $true
-[void] $handle.AsyncWaitHandle.WaitOne(15000)
+$engineDone = $handle.AsyncWaitHandle.WaitOne(15000)
+if (-not $engineDone) {
+    # The engine is stuck somewhere it cannot be stopped (inside Windows, waiting for the phone).
+    # Leaving now for good: a process that stays behind without a window would keep the
+    # destination's records locked. Everything copied so far is complete; a half-read file is
+    # only ever in the staging folder, which the next copy clears.
+    [Environment]::Exit(0)
+}
 try { $worker.Dispose(); $runspace.Dispose() } catch { }

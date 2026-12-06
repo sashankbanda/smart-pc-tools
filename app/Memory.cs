@@ -160,7 +160,14 @@ namespace SmartMemory
         string _status = "";
         public string Status { get { return _status; } set { if (_status == value) return; _status = value; Changed("Status"); } }
         string _statusColor = "#64748B";
-        public string StatusColor { get { return _statusColor; } set { if (_statusColor == value) return; _statusColor = value; Changed("StatusColor"); } }
+        // Kept as the light-theme text; in the dark theme it is shown through ColorMap.
+        public static Dictionary<string, string> ColorMap;
+        public string StatusColor
+        {
+            get { Dictionary<string, string> m = ColorMap; string v; if (m != null && _statusColor != null && m.TryGetValue(_statusColor.ToUpperInvariant(), out v)) return v; return _statusColor; }
+            set { if (_statusColor == value) return; _statusColor = value; Changed("StatusColor"); }
+        }
+        public void RefreshColor() { Changed("StatusColor"); }
 
         public string Name { get; set; }
         public string Detail { get; set; }

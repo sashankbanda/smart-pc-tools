@@ -37,7 +37,6 @@ $ANDROID_APPS = @(
 )
 $PHOTO_TYPES = @('.jpg', '.jpeg', '.heic', '.heif', '.png', '.dng', '.gif', '.tif', '.tiff', '.webp', '.bmp', '.raw')
 $VIDEO_TYPES = @('.mov', '.mp4', '.m4v', '.hevc', '.avi', '.3gp', '.mkv')
-$COPY_FLAGS  = 4 -bor 16 -bor 512 -bor 1024   # Explorer copy: silent, no prompts, no error dialogs
 $RESERVE_BYTES = 512MB                        # never fill the PC's disk completely
 
 $script:Invariant      = [System.Globalization.CultureInfo]::InvariantCulture
@@ -53,7 +52,7 @@ $script:BadCopies      = @{}      # "source key>pc path" pairs the check found n
 $script:Dest           = ''
 $script:Log            = $null
 $script:ManifestWriter = $null
-$script:Buffer         = New-Object byte[] (4MB)
+$script:AutoResumes    = 0        # times in a row the copy carried on by itself after the phone got stuck
 $script:Samples        = New-Object System.Collections.Queue
 $script:LastTick       = [DateTime]::MinValue
 $script:LastDeviceSig  = ''
@@ -91,7 +90,8 @@ function Format-Bytes {
 
 function Get-ErrorText {
     param($ErrorRecord)
-    $exception = $ErrorRecord.Exception
+    $exception = $ErrorRecord
+    if ($ErrorRecord -is [System.Management.Automation.ErrorRecord]) { $exception = $ErrorRecord.Exception }
     while ($exception.InnerException) { $exception = $exception.InnerException }
     $text = ($exception.Message.Trim() -replace '\s+', ' ')
     if ($exception.HResult -lt 0 -and $text -notmatch '0x[0-9A-F]{8}') { $text += (' (0x{0:X8})' -f $exception.HResult) }
@@ -110,7 +110,8 @@ function Test-Cancelled {
 
 function Test-DiskFull {
     param($ErrorRecord)
-    $exception = $ErrorRecord.Exception
+    $exception = $ErrorRecord
+    if ($ErrorRecord -is [System.Management.Automation.ErrorRecord]) { $exception = $ErrorRecord.Exception }
     while ($exception) {
         $code = $exception.HResult -band 0xFFFF
         if ($code -eq 0x70 -or $code -eq 0x27) { return $true }   # ERROR_DISK_FULL, ERROR_HANDLE_DISK_FULL
@@ -127,7 +128,7 @@ function Reset-Progress {
     $P.FilesDone = [int64] 0; $P.BytesDone = [int64] 0
     $P.CurrentName = ''; $P.CurrentFolder = ''; $P.CurrentBytes = [int64] 0; $P.CurrentSize = [int64] 0; $P.Current = $null
     $P.Speed = 0.0; $P.Eta = -1.0; $P.Waiting = $false; $P.Paused = $false
-    $P.Started = [DateTime]::UtcNow
+    $P.Started = [DateTime]::UtcNow; $P.Beat = [DateTime]::UtcNow
     $script:Samples.Clear()
 }
 
@@ -143,6 +144,7 @@ function Set-Current {
 function Update-Progress {
     param([int64] $Current = -1, [switch] $Force)
     if ($Current -ge 0) { $P.CurrentBytes = $Current }
+    $P.Beat = [DateTime]::UtcNow   # the window watches this: no beat for minutes means the engine itself is stuck
     $now = [DateTime]::UtcNow
     if (-not $Force -and ($now - $script:LastTick).TotalMilliseconds -lt 250) { return }
     $script:LastTick = $now
@@ -335,12 +337,18 @@ function Get-StorageFolder {
 
 function Test-SourceAvailable {
     try {
-        $root = Get-StorageFolder
-        if ($script:Source.Kind -eq 'Device') {
-            # A locked phone still shows its storage but lists nothing in it.
-            foreach ($i in $root.Items()) { return $true }
-            return $false
+        if ($script:Source -and $script:Source.Kind -eq 'Device') {
+            # Asked on a thread of its own: listing a phone that has stopped answering never
+            # returns. No answer in time counts as "not there". A locked phone still shows its
+            # storage but lists nothing in it.
+            $probe = [IPhoneTransferApp.DeviceProbe]::Start([string] $script:Source.Device, [string] $script:Source.Storage)
+            $sw = [System.Diagnostics.Stopwatch]::StartNew()
+            while (-not $probe.Wait(100)) {
+                if ($sync.Cancel -or $sw.Elapsed.TotalSeconds -ge 20) { return $false }
+            }
+            return ($probe.Result -eq 1)
         }
+        [void] (Get-StorageFolder)
         return $true
     }
     catch { return $false }
@@ -414,10 +422,17 @@ function Get-SourceFile {
         if (-not [System.IO.File]::Exists($path)) { throw "'$($Entry.Name)' is no longer there." }
         return (New-FileItem $path)
     }
-    $folder = Get-SourceFolder $inside
-    $file = $folder.ParseName($Entry.Name)
-    if ($null -eq $file) { throw "'$($Entry.Name)' is no longer there." }
-    return $file
+    # Found on a thread of its own, with a time limit: walking a phone that has stopped
+    # answering would hang the engine.
+    $locator = [IPhoneTransferApp.ItemLocator]::Start([string] $script:Source.Device, [string] $script:Source.Storage, [string[]] @($inside -split '\\' | Where-Object { $_ }), [string] $Entry.Name)
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    while (-not $locator.Wait(100)) {
+        Assert-NotCancelled
+        $P.Beat = [DateTime]::UtcNow
+        if ($sw.Elapsed.TotalSeconds -ge 30) { throw (New-Object IPhoneTransferApp.SourceStuckException ('{0} stopped answering' -f (Get-SourceName))) }
+    }
+    if ($locator.Error) { throw $locator.Error }
+    return $locator.Result
 }
 
 function Get-AndroidUnits {
@@ -893,10 +908,42 @@ function ConvertTo-CsvField {
     return $text
 }
 
+function Stop-StaleInstances {
+    # A Smart Transfer window that was closed while its engine was stuck inside the phone could
+    # stay behind as a process without a window - still holding the manifest, so the next copy
+    # could not start. Such leftovers (no window, not just starting) are ended. Returns how many.
+    $stopped = 0
+    try {
+        foreach ($p in (Get-CimInstance Win32_Process -Filter "Name='powershell.exe'")) {
+            if ($p.ProcessId -eq $PID -or [string] $p.CommandLine -notlike '*SmartTransfer.ps1*') { continue }
+            $process = Get-Process -Id $p.ProcessId -ErrorAction SilentlyContinue
+            if (-not $process -or $process.MainWindowHandle -ne [IntPtr]::Zero) { continue }
+            if (((Get-Date) - $process.StartTime).TotalSeconds -lt 60) { continue }
+            Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
+            Write-Log "ended a leftover Smart Transfer process without a window (id $($p.ProcessId), started $($process.StartTime))"
+            $stopped++
+        }
+    }
+    catch { Write-Log "could not look for leftover processes: $(Get-ErrorText $_)" }
+    return $stopped
+}
+
 function Open-Manifest {
     $path = Join-Path (Get-MetaDirectory) 'manifest.csv'
     $isNew = -not (Test-Path -LiteralPath $path)
-    $script:ManifestWriter = New-Object System.IO.StreamWriter($path, $true, (New-Object System.Text.UTF8Encoding($false)))
+    $stream = $null
+    for ($try = 1; $null -eq $stream; $try++) {
+        try { $stream = New-Object System.IO.FileStream($path, [System.IO.FileMode]::Append, [System.IO.FileAccess]::Write, [System.IO.FileShare]::Read) }
+        catch {
+            # Held by something else: a leftover of this app is ended and it is tried again;
+            # a short hold (a virus scanner, a backup) passes by itself.
+            Write-Log "the manifest is in use (try $try): $(Get-ErrorText $_)"
+            $ended = Stop-StaleInstances
+            if ($try -ge 6 -and $ended -eq 0) { throw 'Another Smart Transfer window is already copying to this folder (or another program is holding its records). Close that window, then press Continue copying.' }
+            Wait-Quiet 1.5
+        }
+    }
+    $script:ManifestWriter = New-Object System.IO.StreamWriter($stream, (New-Object System.Text.UTF8Encoding($false)))
     $script:ManifestWriter.AutoFlush = $true
     if ($isNew) { $script:ManifestWriter.WriteLine('timestamp,status,folder,name,size_bytes,destination,sha256,seconds,attempts,error') }
 }
@@ -925,102 +972,172 @@ function Get-FreeName {
     }
 }
 
+function Test-Stuck {
+    # Did the source stop answering in the middle of a read (as opposed to failing with an error)?
+    param($ErrorRecord)
+    $exception = $ErrorRecord.Exception
+    while ($exception) {
+        if ($exception -is [IPhoneTransferApp.SourceStuckException]) { return $true }
+        $exception = $exception.InnerException
+    }
+    return $false
+}
+
+function Test-Skipped {
+    param($ErrorRecord)
+    $exception = $ErrorRecord.Exception
+    while ($exception) {
+        if ($exception -is [IPhoneTransferApp.SkippedException]) { return $true }
+        $exception = $exception.InnerException
+    }
+    return $false
+}
+
+function Get-Reason {
+    # Why a file did not make it, in plain words for the screen. The technical text is in the log.
+    param([string] $Text)
+    $phone = Get-SourceName
+    $Cap = $phone.Substring(0, 1).ToUpperInvariant() + $phone.Substring(1)
+    $iphone = ($script:Source -and $script:Source.DeviceKind -eq 'iPhone')
+    if ($Text -match 'skipped by you') { return 'you skipped it' }
+    if ($Text -match 'stopped answering') { return "$Cap stopped answering while sending this file" }
+    if ($Text -match 'received 0 bytes|0x80042007|never arrived') {
+        if ($iphone) { return "$Cap sent nothing for this file - the original is probably only in iCloud" }
+        return "$Cap sent nothing for this file"
+    }
+    if ($Text -match '0x8007001E|0x8007001F|not functioning|cannot read from the specified device') {
+        if ($iphone) { return "$Cap could not hand this file over (it converts photos and videos while sending; 'Keep Originals' in its Photos settings avoids that)" }
+        return "$Cap could not hand this file over"
+    }
+    if ($Text -match '0x8007065D|does not look like|identical to the previous') { return "$Cap sent the wrong data for this file" }
+    if ($Text -match 'size mismatch') { return "$Cap sent only a part of this file" }
+    if ($Text -match 'no longer there') { return "it is no longer on $phone" }
+    if ($Text -match 'read back from disk differs|staged file holds') { return 'the copy on the PC did not match what was received - the disk may have a problem' }
+    if ($Text -match 'denied|0x80070005') { return 'Windows did not allow writing it to the destination' }
+    if ($Text -match 'not connected|is locked') { return "$phone was disconnected or locked" }
+    return $Text
+}
+
+function Send-FileEvent {
+    # One line for the window's activity list: what just happened to a file, and why.
+    #   State: ok | retry (trying again right now) | later (put back for later) | failed | skipped
+    param($Entry, [string] $State, [string] $Text = '', [double] $Seconds = 0)
+    Send-Event 'File' @{ Name = [string] $Entry.Name; Folder = [string] $Entry.Rel; Size = [int64] $Entry.Size; State = $State; Text = $Text; Seconds = $Seconds }
+}
+
+function Wait-Quiet {
+    # A pause that Stop can end, and that keeps the "still alive" beat going.
+    param([double] $Seconds)
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($sw.Elapsed.TotalSeconds -lt $Seconds) {
+        Assert-NotCancelled
+        $P.Beat = [DateTime]::UtcNow
+        Start-Sleep -Milliseconds 100
+    }
+}
+
+function Wait-SourceTask {
+    # Watches a read that runs on its own thread (see SourceTask in Native.cs) until it is done.
+    # A phone can stop answering in the middle of a file and never return from the read - no
+    # error, no timeout. So instead of waiting on it for ever, this watches the bytes coming
+    # in: it says on screen when the phone is slow to send, gives up on a read that has not
+    # moved for too long (SourceStuckException), and lets Stop and "Skip this file" work at
+    # any moment.
+    #   Device     the read is from a phone (more patience, and "waiting for the iPhone" on screen)
+    #   TimeLimit  for a copy that reports no bytes (Explorer's): give up after this many seconds
+    param($Task, [int64] $Size = 0, [bool] $Device = $false, [double] $TimeLimit = 0)
+    # Before the first byte, an iPhone may first convert a video (Transfer to Mac or PC:
+    # Automatic), which takes longer the bigger the file. Once bytes flow, a long silence
+    # means it is stuck.
+    $firstLimit = 120.0; $idleLimit = 120.0
+    if ($Device) { $firstLimit = 90.0 + [math]::Min(510.0, [double] $Size / 10MB); $idleLimit = 45.0 }
+    $savedStep = $P.Step
+    $seen = [int64] -1
+    $quiet = [System.Diagnostics.Stopwatch]::StartNew()
+    $total = [System.Diagnostics.Stopwatch]::StartNew()
+    try {
+        while (-not $Task.Wait(100)) {
+            if ($sync.Cancel) {
+                $Task.Abandon()
+                [void] $Task.Wait(1500)
+                throw (New-Object System.OperationCanceledException)
+            }
+            if ($script:CanSkip -and $sync.SkipFile) {
+                $sync.SkipFile = $false
+                $Task.Abandon()
+                [void] $Task.Wait(500)
+                throw (New-Object IPhoneTransferApp.SkippedException 'skipped by you')
+            }
+            $done = [int64] $Task.Bytes
+            if ($done -ne $seen) { $seen = $done; $quiet.Restart() }
+            $idle = $quiet.Elapsed.TotalSeconds
+            if ($TimeLimit -gt 0) { $idle = $total.Elapsed.TotalSeconds; $limit = $TimeLimit }
+            elseif ($done -le 0) { $limit = $firstLimit }
+            else { $limit = $idleLimit }
+            if ($idle -ge $limit) {
+                $Task.Abandon()
+                throw (New-Object IPhoneTransferApp.SourceStuckException ('{0} stopped answering (nothing for {1} s)' -f (Get-SourceName), [int] $idle))
+            }
+            if ($Device -and $idle -ge 5) { $P.Step = ('waiting for {0} to send it ({1} s)' -f (Get-SourceName), [int] $idle) }
+            elseif ($P.Step -ne $savedStep) { $P.Step = $savedStep }
+            Update-Progress -Current $done
+        }
+    }
+    finally { $P.Step = $savedStep }
+    if ($Task.Error) {
+        if ($Task.Error -is [System.OperationCanceledException]) { throw (New-Object System.OperationCanceledException) }
+        throw $Task.Error
+    }
+    Update-Progress -Current ([int64] $Task.Bytes)
+}
+
 function Read-SourceStream {
-    # Reads a source file start to end in chunks, hashing on the way, writing to $Target
-    # when one is given. Progress and cancellation are checked after every chunk.
+    # Reads a source file start to end, hashing on the way, writing to $Target when one is
+    # given. The read runs on its own thread so a phone that stops answering cannot hang us.
     param($Entry, [string] $Target = '')
     $item = $Entry.Item
-    $buffer = $script:Buffer
-    $sha = [System.Security.Cryptography.SHA256]::Create()
-    $fileIn = $null; $deviceIn = $null; $out = $null
-    $total = [int64] 0
-    $expected = [int64] -1
-    try {
-        if ($item.IsFileSystem) {
-            $fileIn = [System.IO.File]::Open($item.Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
-            $expected = $fileIn.Length
-        }
-        else {
-            $deviceIn = [IPhoneTransferApp.ItemStream]::Open($item)
-            $expected = $deviceIn.Length
-        }
-        if ($Target) { $out = New-Object System.IO.FileStream($Target, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None, 1MB) }
-        $head = $null
-        while ($true) {
-            Assert-NotCancelled
-            if ($fileIn) { $n = $fileIn.Read($buffer, 0, $buffer.Length) }
-            else         { $n = $deviceIn.Read($buffer, $buffer.Length) }
-            if ($n -le 0) { break }
-            if ($null -eq $head) { $head = New-Object byte[] ([math]::Min(32, $n)); [Array]::Copy($buffer, $head, $head.Length) }
-            if ($out) { $out.Write($buffer, 0, $n) }
-            [void] $sha.TransformBlock($buffer, 0, $n, $null, 0)
-            $total += $n
-            Update-Progress -Current $total
-        }
-        if ($out) { $out.Flush($true) }
-    }
-    finally {
-        if ($out) { $out.Close() }
-        if ($fileIn) { $fileIn.Close() }
-        if ($deviceIn) { $deviceIn.Dispose() }
-    }
-    [void] $sha.TransformFinalBlock($buffer, 0, 0)
-    $hash = ([System.BitConverter]::ToString($sha.Hash)).Replace('-', '')
-    $sha.Dispose()
-    return @{ Bytes = $total; Sha = $hash; Expected = $expected; Head = $head }
+    if ($item.IsFileSystem) { $task = [IPhoneTransferApp.SourceTask]::Read($null, [string] $item.Path, $Target) }
+    else { $task = [IPhoneTransferApp.SourceTask]::Read($item, '', $Target) }
+    Wait-SourceTask -Task $task -Size ([int64] $Entry.Size) -Device (-not $item.IsFileSystem)
+    return @{ Bytes = [int64] $task.Bytes; Sha = $task.Sha; Expected = [int64] $task.Expected; Head = $task.Head }
 }
 
 function Get-FileSha256 {
-    # Hashes a file on the PC, with progress; used to read every copy back.
+    # Hashes a file on the PC. During a check the files are hashed ahead in the background
+    # (HashAhead); then the answer is usually there already.
     param([string] $Path)
-    $buffer = $script:Buffer
-    $sha = [System.Security.Cryptography.SHA256]::Create()
-    $stream = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
-    $total = [int64] 0
-    try {
-        while ($true) {
-            Assert-NotCancelled
-            $n = $stream.Read($buffer, 0, $buffer.Length)
-            if ($n -le 0) { break }
-            [void] $sha.TransformBlock($buffer, 0, $n, $null, 0)
-            $total += $n
-            Update-Progress -Current $total
-        }
+    $ahead = $script:HashAhead
+    if ($ahead -and $ahead.Contains($Path)) {
+        while (-not $ahead.Wait($Path, 100)) { Assert-NotCancelled; Update-Progress }
+        $failure = $ahead.Error($Path)
+        if ($failure) { throw $failure }
+        return $ahead.Sha($Path)
     }
-    finally { $stream.Close() }
-    [void] $sha.TransformFinalBlock($buffer, 0, 0)
-    $hash = ([System.BitConverter]::ToString($sha.Hash)).Replace('-', '')
-    $sha.Dispose()
-    return $hash
+    $task = [IPhoneTransferApp.SourceTask]::Read($null, $Path, '')
+    Wait-SourceTask -Task $task
+    return $task.Sha
 }
 
 function Copy-ViaExplorer {
     # Last-resort engine for a phone file the byte stream keeps failing on: Explorer's own
-    # copy. It reports nothing back, so it gets a private folder and we watch for the file.
+    # copy, into a private folder. It runs on its own thread with a time limit - Explorer's
+    # copy waits for ever on a phone that has stopped answering.
     param($Entry, [string] $Staging)
     $private = $Staging + '.d'
     [void] [System.IO.Directory]::CreateDirectory($private)
-    $target = $script:Shell.NameSpace($private)
-    if ($null -eq $target) { throw "cannot open the staging folder $private" }
+    $limit = [math]::Max([double] 60, [double] $Entry.Size / 1MB * 2)
+    $task = [IPhoneTransferApp.SourceTask]::ShellCopy($Entry.Item, $private)
+    Wait-SourceTask -Task $task -Size ([int64] $Entry.Size) -Device $true -TimeLimit $limit
     $arrival = Join-Path $private $Entry.Name
-    $timeout = [math]::Max([double] 60, [double] $Entry.Size / 1MB * 2)
-    $target.CopyHere($Entry.Item, $COPY_FLAGS)
-    $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    while ($sw.Elapsed.TotalSeconds -lt $timeout) {
-        Assert-NotCancelled
-        if (Test-Path -LiteralPath $arrival) {
-            try {
-                $probe = [System.IO.File]::Open($arrival, 'Open', 'Write', 'None'); $probe.Close()
-                Move-Item -LiteralPath $arrival -Destination $Staging -Force
-                Remove-Item -LiteralPath $private -Recurse -Force -ErrorAction SilentlyContinue
-                $hash = Get-FileSha256 $Staging
-                return @{ Bytes = (Get-Item -LiteralPath $Staging).Length; Sha = $hash; Expected = [int64] -1; ReadBack = $true; FromExplorer = $true }
-            }
-            catch { if (Test-Cancelled $_) { throw } }
-        }
-        Start-Sleep -Milliseconds 200
+    if (-not (Test-Path -LiteralPath $arrival)) {
+        $arrived = @(Get-ChildItem -LiteralPath $private -File -Force)
+        if ($arrived.Count -ne 1) { throw 'the file never arrived' }
+        $arrival = $arrived[0].FullName
     }
-    throw "the file never arrived (waited $([int] $sw.Elapsed.TotalSeconds) s)"
+    Move-Item -LiteralPath $arrival -Destination $Staging -Force
+    Remove-Item -LiteralPath $private -Recurse -Force -ErrorAction SilentlyContinue
+    $hash = Get-FileSha256 $Staging
+    return @{ Bytes = (Get-Item -LiteralPath $Staging).Length; Sha = $hash; Expected = [int64] -1; ReadBack = $true; FromExplorer = $true }
 }
 
 function Remove-Partial {
@@ -1070,7 +1187,11 @@ function Reset-DeviceConnection {
 }
 
 function Copy-OneFile {
-    # Returns @{ Ok; Status; Path; Bytes; Sha; Error; DiskFull }. Never throws except for cancel.
+    # Gets one file off the source into the staging folder and makes sure it is this file,
+    # and complete. The last steps (read it back from the disk, dates, move into place) are
+    # then handed to the background finisher, so the next file can be read meanwhile.
+    # Returns @{ Ok = $true; Finish } or @{ Ok = $false; Error; Stuck; Skipped; DiskFull }.
+    # Never throws except for cancel.
     param($Job, [string] $StagingDirectory)
     $entry = $Job.Entry
     $key = Get-EntryKey $entry
@@ -1117,37 +1238,18 @@ function Copy-OneFile {
                     throw $looksWrong
                 }
             }
-            $onDisk = (Get-Item -LiteralPath $staging -Force).Length
-            if ($onDisk -ne $result.Bytes) { throw ('the staged file holds {0} bytes, expected {1}' -f $onDisk, $result.Bytes) }
-            if (-not $result.ReadBack) {
-                $P.Step = 'reading back'
-                $again = Get-FileSha256 $staging
-                $P.Step = ''
-                if ($again -ne $result.Sha) { throw 'the copy read back from disk differs from what was received' }
-            }
-
-            Set-FileTimes -Path $staging -Entry $entry
-            [void] [System.IO.Directory]::CreateDirectory($Job.TargetDirectory)
-            $final = Get-FreeName $Job.Landing
-            $status = 'copied'
-            if ($final -ne $Job.Landing) { $status = 'renamed' }
-            try { [System.IO.File]::Move($staging, $final) }
-            catch {
-                if (Test-Path -LiteralPath $final) { throw }
-                [System.IO.File]::Copy($staging, $final, $false); [System.IO.File]::Delete($staging)
-            }
             $sw.Stop()
             # A fingerprint only counts when it is beyond doubt: bytes we read ourselves, in a
             # transfer where the phone never handed over wrong data. Otherwise none is recorded
             # and the check reads the file from the phone again.
-            $fingerprint = $result.Sha
-            if ($result.FromExplorer -or $shaky) { $fingerprint = '' }
-            Write-ManifestRow -Status $status -Entry $entry -Size $result.Bytes -FinalPath $final -Sha $fingerprint -Seconds $sw.Elapsed.TotalSeconds -Attempts $attempt -ErrorText $note
-            Add-DestIndex -Path $final -Size $result.Bytes -Mod $entry.Mod
-            if ($fingerprint) { $script:Manifest[$key] = @{ Dest = $final; Sha = $fingerprint; Size = $result.Bytes } }
-            else { [void] $script:Manifest.Remove($key) }
+            $modTicks = [int64] 0; $creTicks = [int64] 0
+            if ($entry.Mod) { $modTicks = $entry.Mod.Ticks }
+            if ($entry.Cre) { $creTicks = $entry.Cre.Ticks }
+            $tag = @{ Job = $Job; Sha = $result.Sha; Trusted = (-not ($result.FromExplorer -or $shaky)); Attempts = $attempt; Note = $note; Bytes = [int64] $result.Bytes; Seconds = $sw.Elapsed.TotalSeconds }
+            $finish = [IPhoneTransferApp.FinishTask]::Start($staging, [string] $result.Sha, [int64] $result.Bytes, (-not $result.ReadBack), [string] $Job.TargetDirectory, [string] $Job.Landing, $modTicks, $creTicks, $tag)
             $script:LastCopy = @{ Key = $key; Sha = $result.Sha; Name = $entry.Name }
-            return @{ Ok = $true; Status = $status; Path = $final; Bytes = $result.Bytes; Sha = $result.Sha; Attempts = $attempt }
+            $script:RepairLevel = 0
+            return @{ Ok = $true; Finish = $finish; Bytes = [int64] $result.Bytes; Attempts = $attempt }
         }
         catch {
             $sw.Stop()
@@ -1156,6 +1258,7 @@ function Copy-OneFile {
             $text = Get-ErrorText $_
             Write-Log "copy of $($entry.Rel)\$($entry.Name) failed (attempt $attempt): $text"
             $P.CurrentBytes = [int64] 0
+            if (Test-Skipped $_) { return @{ Ok = $false; Skipped = $true; Error = 'skipped by you'; Attempts = $attempt } }
             if (Test-DiskFull $_) { return @{ Ok = $false; DiskFull = $true; Error = $text; Attempts = $attempt } }
 
             if ($script:Source.Kind -eq 'Device' -and -not (Test-SourceAvailable)) {
@@ -1165,17 +1268,28 @@ function Copy-OneFile {
                 $attempt--   # a disconnect is not the file's fault
                 $resetNeeded = $true
             }
+            elseif (Test-Stuck $_) {
+                # Connected, but it stopped sending in the middle of the file. The caller lets
+                # the phone settle, puts this file back for later and goes on with the others.
+                return @{ Ok = $false; Stuck = $true; Error = $text; Attempts = $attempt }
+            }
             elseif ($attempt -ge 4) {
                 if ($text -match 'received 0 bytes|0x8007001E|never arrived|0x80042007|0x8007065D') { $script:Unavailable[$key] = $text }
                 return @{ Ok = $false; Error = $text; Attempts = $attempt }
             }
             else {
-                Start-Sleep -Seconds ([math]::Min([double] 8, [math]::Pow(2, $attempt)))
+                Send-FileEvent $entry 'retry' ('{0} - trying again (try {1} of 4)' -f (Get-Reason $text), ($attempt + 1))
+                Wait-Quiet ([math]::Min([double] 4, [math]::Pow(2, $attempt - 1)))
             }
 
             if ($resetNeeded -and $script:Source.Kind -eq 'Device') { Reset-DeviceConnection }
             # A fresh handle: the old one may have gone stale with the hiccup.
-            try { $entry.Item = Get-SourceFile $entry } catch { Write-Log "  could not re-open it yet: $(Get-ErrorText $_)" }
+            try { $entry.Item = Get-SourceFile $entry }
+            catch {
+                if (Test-Cancelled $_) { throw }
+                Write-Log "  could not re-open it yet: $(Get-ErrorText $_)"
+                if (Test-Stuck $_) { return @{ Ok = $false; Stuck = $true; Error = (Get-ErrorText $_); Attempts = $attempt } }
+            }
             # Last try on a phone: let Explorer's own copy have a go, in case the stream is the problem.
             if ($attempt -eq 3 -and $script:Source.Kind -eq 'Device') { $useExplorer = $true }
         }
@@ -1217,6 +1331,7 @@ function Read-SourceTrusted {
                 if (-not $problem) {
                     $script:LastCheckRead = @{ Key = $key; Sha = $r.Sha }
                     $script:UnreliableInARow = 0
+                    $script:RepairLevel = 0
                     return @{ Sha = $r.Sha }
                 }
             }
@@ -1226,6 +1341,7 @@ function Read-SourceTrusted {
                 if ($script:Source.Kind -eq 'Device' -and -not (Test-SourceAvailable)) {
                     if (-not (Wait-ForDevice)) { throw (New-Object System.OperationCanceledException) }
                 }
+                elseif (Test-Stuck $_) { Wait-ForReplug }
             }
             $lastError = $problem
             Write-Log "check: unreliable read of $($Entry.Rel)\$($Entry.Name) (try $try): $problem"
@@ -1246,36 +1362,144 @@ function Read-SourceTrusted {
     return @{ Sha = $null; Error = $lastError }
 }
 
-function Wait-ForReplug {
-    # The phone is connected but has stopped handing over files. Usually unplugging it and
-    # plugging it back in (and unlocking it) fixes that. Wait for exactly that, or for the
-    # "Try again now" button, or for Stop.
-    Write-Log 'the source keeps failing - asking for it to be plugged in again'
+function Repair-Source {
+    # The source is connected but not handing over files. Nobody may be at the PC, so this
+    # does not wait for a person: it lets the phone settle, opens a fresh connection and
+    # lets the caller try again - with a longer pause each time in a row that it does not
+    # help (15 s, 30 s, 1 min ... 5 min at most), for as long as it takes. It ends early
+    # when the phone is plugged in again, when "Try again now" is pressed, or when the read
+    # that got stuck inside the phone comes back. The window shows what is going on.
+    param([string] $Why = '')
+    $script:RepairLevel = [int] $script:RepairLevel + 1
+    $level = $script:RepairLevel
+    $delay = [math]::Min([double] 300, 15 * [math]::Pow(2, [math]::Min(10, $level - 1)))
+    Write-Log ("the source is not handing over files ({0}) - repair try {1}, carrying on in at most {2} s" -f $Why, $level, [int] $delay)
     $P.Waiting = $true
     $sync.TryAgain = $false
-    Send-Event 'Trouble' @{ On = $true }
+    Send-Event 'Trouble' @{ On = $true; Level = $level; Seconds = $delay; Until = [DateTime]::UtcNow.AddSeconds($delay) }
     $sawGone = $false
+    $stuckReads = [IPhoneTransferApp.SourceTask]::Unfinished
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $lastProbe = -10.0
     try {
-        while (-not $sync.Cancel) {
+        while ($true) {
+            Assert-NotCancelled
+            $P.Beat = [DateTime]::UtcNow
             if ($sync.TryAgain) { $sync.TryAgain = $false; Write-Log 'trying again (button)'; break }
-            Start-Sleep -Seconds 2
-            if ($script:Source.Kind -ne 'Device') { continue }
-            if (-not (Test-SourceAvailable)) { $sawGone = $true }
-            elseif ($sawGone) { Write-Log 'source was plugged in again'; break }
+            $elapsed = $sw.Elapsed.TotalSeconds
+            if ($elapsed -ge $delay) { Write-Log 'trying again by itself'; break }
+            if ($script:Source.Kind -eq 'Device' -and ($elapsed - $lastProbe) -ge 3) {
+                $lastProbe = $elapsed
+                if (-not (Test-SourceAvailable)) { $sawGone = $true }
+                elseif ($sawGone) { Write-Log 'source was plugged in again'; break }
+                elseif ($elapsed -ge 3 -and $stuckReads -gt 0 -and [IPhoneTransferApp.SourceTask]::Unfinished -eq 0) { Write-Log 'the source let go of the stuck read'; break }
+            }
+            Start-Sleep -Milliseconds 250
         }
     }
     finally {
         $P.Waiting = $false
         Send-Event 'Trouble' @{ On = $false }
     }
-    if ($sync.Cancel) { throw (New-Object System.OperationCanceledException) }
     Reset-DeviceConnection
     $script:Samples.Clear()
 }
 
+function Wait-ForReplug { Repair-Source 'several files in a row failed' }
+
 # ---------------------------------------------------------------------------
 # copy command
 # ---------------------------------------------------------------------------
+
+function Add-Retry {
+    # A file that did not make it this time. It goes to the back of the queue to be tried
+    # again after the others - or, when it has had its chances, is reported for good.
+    #   error    4 attempts failed: up to 3 rounds (a phone often manages a file later that it
+    #            could not hand over a minute ago). While the phone itself is in trouble a
+    #            failure is not held against the file (a few times).
+    #   stuck    the phone stopped answering on it: up to 4 times
+    #   skipped  the user pressed "Skip this file": it gets its remaining rounds at the end
+    #   finish   the copy on the PC did not survive being read back: like an error
+    param($State, $Item, [string] $Text, [string] $Kind = 'error')
+    $entry = $Item.Job.Entry
+    $again = $false
+    switch ($Kind) {
+        'stuck' { $Item.Stalls++; $again = ($Item.Stalls -lt 4) }
+        default {
+            if ($Kind -ne 'skipped' -and $script:RepairLevel -gt 0 -and $Item.Free -lt 3) { $Item.Free++; $again = $true }
+            else { $Item.Round++; $again = ($Item.Round -le 3) }
+        }
+    }
+    $reason = Get-Reason $Text
+    if ($again) {
+        [void] $State.Queue.Add($Item)
+        Write-Log "  $($entry.Rel)\$($entry.Name) will be tried again after the others ($Text)"
+        if ($Kind -eq 'skipped') { Send-FileEvent $entry 'skipped' 'skipped - it will be tried once more after the others' }
+        else { Send-FileEvent $entry 'later' ($reason + ' - it will be tried again after the others') }
+        return
+    }
+    $info = $State.PerFolder[$Item.Job.Folder]
+    $info.Failed++
+    [void] $State.Failed.Add(@{ Folder = $Item.Job.Folder; Name = $entry.Name; Error = $reason })
+    Write-ManifestRow -Status 'failed' -Entry $entry -Size $entry.Size -FinalPath $Item.Job.Landing -Sha '' -Seconds 0 -Attempts $Item.Round -ErrorText $Text
+    Send-FileEvent $entry 'failed' ($reason + ' - not copied')
+    if (-not $Item.Counted) {
+        $Item.Counted = $true
+        $P.FilesDone = [int64] $P.FilesDone + 1
+        $P.BytesDone = [int64] $P.BytesDone + $entry.Size
+    }
+    Send-Event 'CopyFolderProgress' @{ Name = $Item.Job.Folder; Done = $info.Done; ToCopy = $info.ToCopy; Failed = $info.Failed; DoneBytes = $info.DoneBytes; ToCopyBytes = $info.ToCopyBytes; TotalCopied = $State.Copied; TotalFailed = $State.Failed.Count }
+}
+
+function Complete-Finished {
+    # Collects the files the background finisher is done with, in order: a good one is
+    # recorded (manifest, counts, a line on screen), a bad one goes round again.
+    # -All waits for every one of them.
+    param($State, [switch] $All)
+    while ($State.Finishing.Count -gt 0) {
+        $pair = $State.Finishing[0]
+        $finish = $pair.Finish
+        if (-not $finish.IsDone) {
+            if (-not $All) { return }
+            while (-not $finish.Wait(100)) { $P.Beat = [DateTime]::UtcNow }
+        }
+        $State.Finishing.RemoveAt(0)
+        $item = $pair.Item
+        $tag = $finish.Tag
+        $job = $item.Job
+        $entry = $job.Entry
+        $key = Get-EntryKey $entry
+        if ($finish.Error) {
+            $text = Get-ErrorText $finish.Error
+            Write-Log "finishing $($entry.Rel)\$($entry.Name) failed: $text"
+            [void] $script:Manifest.Remove($key)
+            if (Test-DiskFull $finish.Error) {
+                $State.StopReason = 'The PC''s disk is full, so copying stopped. Free up some space (or pick another drive) and press Copy again - it continues where it stopped.'
+                $item.Round = 99
+            }
+            Add-Retry -State $State -Item $item -Text $text -Kind 'finish'
+            continue
+        }
+        $status = 'copied'
+        if ($finish.Renamed) { $status = 'renamed'; $State.Renamed++ }
+        $final = [string] $finish.FinalPath
+        $fingerprint = ''
+        if ($tag.Trusted) { $fingerprint = [string] $tag.Sha }
+        $seconds = [double] $tag.Seconds + [double] $finish.Seconds
+        Write-ManifestRow -Status $status -Entry $entry -Size $tag.Bytes -FinalPath $final -Sha $fingerprint -Seconds $seconds -Attempts $tag.Attempts -ErrorText $tag.Note
+        Add-DestIndex -Path $final -Size $tag.Bytes -Mod $entry.Mod
+        if ($fingerprint) { $script:Manifest[$key] = @{ Dest = $final; Sha = $fingerprint; Size = $tag.Bytes } }
+        else { [void] $script:Manifest.Remove($key) }
+        $info = $State.PerFolder[$job.Folder]
+        $State.Copied++; $State.CopiedBytes += $tag.Bytes
+        $info.Done++; $info.DoneBytes += $tag.Bytes
+        $text = ''
+        if ($status -eq 'renamed') { $text = 'kept as ' + (Split-Path -Leaf $final) + ' (another file had that name)' }
+        elseif ($item.Round -gt 1 -or $item.Stalls -gt 0 -or $tag.Attempts -gt 1) { $text = 'copied after another try' }
+        Send-FileEvent $entry 'ok' $text $tag.Seconds
+        Send-Event 'CopyFolderProgress' @{ Name = $job.Folder; Done = $info.Done; ToCopy = $info.ToCopy; Failed = $info.Failed; DoneBytes = $info.DoneBytes; ToCopyBytes = $info.ToCopyBytes; TotalCopied = $State.Copied; TotalFailed = $State.Failed.Count }
+    }
+}
 
 function Invoke-Copy {
     param([string[]] $Names)
@@ -1318,10 +1542,18 @@ function Invoke-Copy {
     Send-Event 'CopyPlan' @{ Folders = $planList; Files = $jobs.Count; Bytes = $bytes; Already = $already; AlreadyBytes = $alreadyBytes }
     Write-Log ("copy plan: {0} files ({1}) to copy, {2} already there" -f $jobs.Count, (Format-Bytes $bytes), $already)
 
-    $copied = 0; $copiedBytes = [int64] 0; $renamed = 0
+    # Reading from the source is the slow part, so nothing else may hold it up: while one
+    # file is finished in the background (FinishTask), the next is already being read.
+    # A file that fails goes to the back of the queue - the copy carries on with the others
+    # and comes back to it (Add-Retry).
+    $state = @{
+        Queue = (New-Object System.Collections.ArrayList); Finishing = (New-Object System.Collections.ArrayList)
+        PerFolder = $perFolder; Failed = (New-Object System.Collections.ArrayList)
+        Copied = 0; CopiedBytes = [int64] 0; Renamed = 0; StopReason = ''
+    }
+    foreach ($job in $jobs) { [void] $state.Queue.Add(@{ Job = $job; Round = 1; Stalls = 0; Free = 0; Counted = $false }) }
     $script:LastCopy = $null
-    $failed = New-Object System.Collections.ArrayList
-    $stopReason = ''
+    $script:RepairLevel = 0
     $cancelled = $false
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
 
@@ -1329,94 +1561,108 @@ function Invoke-Copy {
     Open-Manifest
     [IPhoneTransferApp.Native]::KeepAwake($true)
     try {
-        # Files that fail are tried once more at the end, after everything else - a phone often
-        # manages a file later that it could not hand over a minute ago.
-        $queue = New-Object System.Collections.ArrayList
-        foreach ($job in $jobs) { [void] $queue.Add(@{ Job = $job; Round = 1 }) }
         $inARow = 0
-        for ($q = 0; $q -lt $queue.Count; $q++) {
-            $job = $queue[$q].Job
-            $round = $queue[$q].Round
-            while ($sync.Pause -and -not $sync.Cancel) { $P.Paused = $true; Start-Sleep -Milliseconds 200 }
+        $q = 0
+        while ($true) {
+            if ($q -ge $state.Queue.Count) {
+                # Everything was read: wait for the finisher, which may send a file round again.
+                $P.Step = 'finishing the last files'
+                Complete-Finished $state -All
+                $P.Step = ''
+                if ($q -ge $state.Queue.Count) { break }
+            }
+            Complete-Finished $state
+            if ($state.StopReason) { break }
+            while ($sync.Pause -and -not $sync.Cancel) { $P.Paused = $true; $P.Beat = [DateTime]::UtcNow; Complete-Finished $state; Start-Sleep -Milliseconds 200 }
             $P.Paused = $false
             if ($sync.Cancel) { $cancelled = $true; break }
+            # Do not run far ahead of the disk: a slow one would end up with gigabytes waiting in memory.
+            while (([IPhoneTransferApp.FinishTask]::Pending -ge 48 -or [IPhoneTransferApp.FinishTask]::PendingBytes -gt 2GB) -and -not $sync.Cancel) {
+                $P.Beat = [DateTime]::UtcNow
+                Complete-Finished $state
+                Start-Sleep -Milliseconds 50
+            }
 
+            $item = $state.Queue[$q]; $q++
+            $job = $item.Job
             $entry = $job.Entry
             $free = [IPhoneTransferApp.Native]::GetFreeBytes($script:Dest)
             if ($free -ge 0 -and $free -lt ($entry.Size + $RESERVE_BYTES)) {
-                $stopReason = 'The PC''s disk is almost full, so copying stopped. Free up some space (or pick another drive) and press Copy again - it continues where it stopped.'
+                $state.StopReason = 'The PC''s disk is almost full, so copying stopped. Free up some space (or pick another drive) and press Copy again - it continues where it stopped.'
                 break
             }
 
-            if ($round -gt 1) { $P.Step = 'second try' } else { $P.Step = '' }
+            if ($item.Round -gt 1 -or $item.Stalls -gt 0 -or $item.Free -gt 0) { $P.Step = 'another try' } else { $P.Step = '' }
             Set-Current -Name $entry.Name -Folder $job.Folder -Size $entry.Size
             Update-Progress -Force
+            $sync.SkipFile = $false
+            $script:CanSkip = $true
             try { $result = Copy-OneFile -Job $job -StagingDirectory $staging }
             catch {
                 if (Test-Cancelled $_) { $cancelled = $true; break }
                 $result = @{ Ok = $false; Error = (Get-ErrorText $_); Attempts = 1 }
             }
-            $P.Step = ''
+            finally { $script:CanSkip = $false; $P.Step = '' }
 
-            $info = $perFolder[$job.Folder]
-            $final = $true
             if ($result.Ok) {
                 $inARow = 0
-                $copied++; $copiedBytes += $result.Bytes
-                if ($result.Status -eq 'renamed') { $renamed++ }
-                $info.Done++; $info.DoneBytes += $result.Bytes
+                [void] $state.Finishing.Add(@{ Finish = $result.Finish; Item = $item })
+                if (-not $item.Counted) {
+                    $item.Counted = $true
+                    $P.FilesDone = [int64] $P.FilesDone + 1
+                    $P.BytesDone = [int64] $P.BytesDone + $entry.Size
+                }
+            }
+            elseif ($result.DiskFull) {
+                $item.Round = 99
+                Add-Retry -State $state -Item $item -Text $result.Error
+                $state.StopReason = 'The PC''s disk is full, so copying stopped. Free up some space (or pick another drive) and press Copy again - it continues where it stopped.'
+                break
+            }
+            elseif ($result.Skipped) { Add-Retry -State $state -Item $item -Text $result.Error -Kind 'skipped' }
+            elseif ($result.Stuck) {
+                # The phone stopped answering on this file. It may be the file, it may be the
+                # phone: let the phone settle, then go on with the next file and see.
+                Add-Retry -State $state -Item $item -Text $result.Error -Kind 'stuck'
+                try { Repair-Source $result.Error }
+                catch { if (Test-Cancelled $_) { $cancelled = $true; break }; throw }
             }
             else {
                 $inARow++
-                if ($result.DiskFull) {
-                    $info.Failed++
-                    [void] $failed.Add(@{ Folder = $job.Folder; Name = $entry.Name; Error = $result.Error })
-                    Write-ManifestRow -Status 'failed' -Entry $entry -Size $entry.Size -FinalPath $job.Landing -Sha '' -Seconds 0 -Attempts $result.Attempts -ErrorText $result.Error
-                    $stopReason = 'The PC''s disk is full, so copying stopped. Free up some space (or pick another drive) and press Copy again - it continues where it stopped.'
-                    break
-                }
-                if ($round -eq 1) {
-                    [void] $queue.Add(@{ Job = $job; Round = 2 })   # one more go at the end
-                    $final = $false
-                    Write-Log "  $($entry.Rel)\$($entry.Name) will be tried again at the end"
-                }
-                else {
-                    $info.Failed++
-                    [void] $failed.Add(@{ Folder = $job.Folder; Name = $entry.Name; Error = $result.Error })
-                    Write-ManifestRow -Status 'failed' -Entry $entry -Size $entry.Size -FinalPath $job.Landing -Sha '' -Seconds 0 -Attempts $result.Attempts -ErrorText $result.Error
-                }
-                # Several files in a row failing means the phone itself is stuck, not the files.
+                Add-Retry -State $state -Item $item -Text $result.Error
+                # Several files in a row failing means the phone itself is in trouble, not the files.
                 if ($inARow -ge 3 -and $script:Source.Kind -eq 'Device') {
-                    try { Wait-ForReplug }
-                    catch { if (Test-Cancelled $_) { $cancelled = $true; break } }
+                    try { Repair-Source 'several files in a row failed' }
+                    catch { if (Test-Cancelled $_) { $cancelled = $true; break }; throw }
                     $inARow = 0
                 }
             }
-            if ($final) {
-                $P.FilesDone = [int64] $P.FilesDone + 1
-                $P.BytesDone = [int64] $P.BytesDone + $entry.Size
-            }
             $P.CurrentBytes = [int64] 0
             Update-Progress -Force
-            Send-Event 'CopyFolderProgress' @{ Name = $job.Folder; Done = $info.Done; ToCopy = $info.ToCopy; Failed = $info.Failed; DoneBytes = $info.DoneBytes; ToCopyBytes = $info.ToCopyBytes; TotalCopied = $copied; TotalFailed = $failed.Count }
         }
     }
     finally {
+        $script:CanSkip = $false
+        # Whatever happened: every file already received is finished properly, so everything
+        # counted as copied is complete and in its place.
+        try { $P.Step = 'finishing the last files'; Complete-Finished $state -All } catch { Write-Log "finishing failed: $(Get-ErrorText $_)" }
+        $P.Step = ''
         [IPhoneTransferApp.Native]::KeepAwake($false)
         Close-Manifest
         try { if (@(Get-ChildItem -LiteralPath $staging -Force).Count -eq 0) { Remove-Item -LiteralPath $staging -Force } } catch { }
     }
     $sw.Stop()
 
-    $complete = (-not $cancelled) -and (-not $stopReason) -and $failed.Count -eq 0
+    $failed = $state.Failed
+    $complete = (-not $cancelled) -and (-not $state.StopReason) -and $failed.Count -eq 0
     if ($complete) { Save-Session -State 'copied' -Names $Names } else { Save-Session -State 'copying' -Names $Names }
     $speed = 0.0
-    if ($sw.Elapsed.TotalSeconds -gt 0) { $speed = $copiedBytes / $sw.Elapsed.TotalSeconds }
-    Write-Log ("copy finished: {0} copied ({1}), {2} failed, cancelled={3}, stop='{4}'" -f $copied, (Format-Bytes $copiedBytes), $failed.Count, $cancelled, $stopReason)
+    if ($sw.Elapsed.TotalSeconds -gt 0) { $speed = $state.CopiedBytes / $sw.Elapsed.TotalSeconds }
+    Write-Log ("copy finished: {0} copied ({1}) in {2} s, {3} failed, cancelled={4}, stop='{5}'" -f $state.Copied, (Format-Bytes $state.CopiedBytes), [int] $sw.Elapsed.TotalSeconds, $failed.Count, $cancelled, $state.StopReason)
     Send-Event 'CopyDone' @{
-        Copied = $copied; CopiedBytes = $copiedBytes; Renamed = $renamed; Already = $already; AlreadyBytes = $alreadyBytes
-        Failed = @($failed); Cancelled = $cancelled; StopReason = $stopReason; Seconds = $sw.Elapsed.TotalSeconds; Speed = $speed
-        NotAttempted = [int64] ($jobs.Count - $P.FilesDone)
+        Copied = $state.Copied; CopiedBytes = $state.CopiedBytes; Renamed = $state.Renamed; Already = $already; AlreadyBytes = $alreadyBytes
+        Failed = @($failed); Cancelled = $cancelled; StopReason = $state.StopReason; Seconds = $sw.Elapsed.TotalSeconds; Speed = $speed
+        NotAttempted = [int64] [math]::Max(0, $jobs.Count - $state.Copied - $failed.Count)
     }
     $cache = @{}
     foreach ($name in $Names) { Send-Event 'FolderStatus' (Get-FolderSummary -Name $name -Cache $cache) }
@@ -1495,6 +1741,17 @@ function Invoke-Verify {
     $allResults = New-Object System.Collections.ArrayList
     $summaries = New-Object System.Collections.ArrayList
 
+    # The copies on the PC are hashed ahead in the background, in the order the check needs
+    # them: one at a time on a hard disk, several at once when the disk is fast (an SSD).
+    $aheadPaths = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($name in $Names) { foreach ($step in $plans[$name]) { if ($step.Copy) { $aheadPaths.Add([string] $step.Copy.Path) } } }
+    $script:HashAhead = $null
+    if ($aheadPaths.Count -gt 0) {
+        $threads = [math]::Max(1, [math]::Min(4, [Environment]::ProcessorCount - 1))
+        $script:HashAhead = [IPhoneTransferApp.HashAhead]::new([string[]] $aheadPaths.ToArray(), [int] $threads)
+    }
+
+    try {
     foreach ($name in $Names) {
         $plan = $plans[$name]
         $folderFiles = New-Object System.Collections.ArrayList
@@ -1604,6 +1861,11 @@ function Invoke-Verify {
         [void] $summaries.Add($summary)
         Write-Log ("check {0}: {1} of {2} files OK" -f $name, $okCount, $phoneFiles)
         Send-Event 'FolderVerified' $summary
+    }
+
+    }
+    finally {
+        if ($script:HashAhead) { Write-Log "check: hashed with $($script:HashAhead.Threads) thread(s)"; $script:HashAhead.Stop(); $script:HashAhead = $null }
     }
 
     $report = Save-CheckReport -Summaries $summaries -Results $allResults -Full $Full
@@ -1888,8 +2150,19 @@ function Invoke-Delete {
                 # (edit files, screenshots) whose content can change without the size changing.
                 if ($record.Sha -and ($item.IsFileSystem -or $record.Size -le 512KB)) {
                     $same = $false
+                    $stuck = $false
                     try { $same = ((Read-SourceStream -Entry @{ Item = $item }).Sha -eq $record.Sha) }
-                    catch { if (Test-Cancelled $_) { throw } }
+                    catch {
+                        if (Test-Cancelled $_) { throw }
+                        $stuck = (Test-Stuck $_)
+                    }
+                    if ($stuck) {
+                        # The phone stopped answering: wait for it, then read the folder again.
+                        Write-Log "delete: the source stopped answering at $rel\$fileName - waiting, then reading the folder again"
+                        Wait-ForReplug
+                        $again = $true
+                        break
+                    }
                     if (-not $same) { $kept++; Write-Log "delete: kept $rel\$fileName - it no longer matches the checked fingerprint"; continue }
                 }
 
@@ -2018,6 +2291,7 @@ function Start-Engine {
             $script:Log.AutoFlush = $true
         }
         Write-Log 'engine started'
+        [void] (Stop-StaleInstances)
         Send-Event 'EngineReady'
         $lastPoll = [DateTime]::MinValue
         while (-not $sync.Quit) {
